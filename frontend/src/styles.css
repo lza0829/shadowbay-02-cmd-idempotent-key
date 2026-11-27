@@ -238,3 +238,15 @@ th { color: var(--mute); font-weight: 600; font-size: 0.8rem; }
   .影缝 { writing-mode: horizontal-tb; flex-direction: row; padding: 0.2rem 0; }
   .顶骨 { text-align: left; max-width: none; }
 }
+
+.对账双栏 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.75rem;
+  margin: 0.6rem 0 1.1rem;
+}
+.对账双栏 .影栏 { min-height: 8rem; }
+.对账双栏 .影体 { min-height: 5rem; }
+@media (max-width: 820px) {
+  .对账双栏 { grid-template-columns: 1fr; }
+}

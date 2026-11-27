@@ -43,6 +43,23 @@ export default function 入口() {
         <button className="铜钮" onClick={() => 刷().catch((e) => setMsg(String(e)))}>
           刷新
         </button>
+        <button
+          className="铜钮"
+          onClick={() =>
+            post("/演示/幂等在线")
+              .then(() => post("/演示/幂等网关重试"))
+              .then(() => post("/演示/幂等网关重试"))
+              .then((x) => {
+                setMsg(
+                  `同键三枪已复用 ${x.重试.令号} · 廊行+${x.重试.廊行增量} 补投+${x.重试.补投增量}`,
+                );
+                return 刷();
+              })
+              .catch((e) => setMsg(String(e)))
+          }
+        >
+          演练指令幂等（同键三枪）
+        </button>
         {msg && <span className="讯">{msg}</span>}
       </div>
 

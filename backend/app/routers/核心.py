@@ -1,11 +1,15 @@
 import json
+import sqlite3
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from app.db import 连接, 预置目录
+from app.modules import 指令幂等键 as 幂等键
 from app.seed import 现在
 
 api = APIRouter()
@@ -159,9 +163,18 @@ def 写上报(body: 上报入):
 
 
 @api.get("/指令廊")
-def 列指令():
+def 列指令(令号键: str | None = None):
     c = 连接()
-    rows = [行(r) for r in c.execute("SELECT * FROM 指令廊 ORDER BY 下发时 DESC LIMIT 100").fetchall()]
+    if 令号键:
+        rows = [
+            行(r)
+            for r in c.execute(
+                "SELECT * FROM 指令廊 WHERE 令号键=? ORDER BY 下发时 DESC, 令号 DESC",
+                (令号键,),
+            ).fetchall()
+        ]
+    else:
+        rows = [行(r) for r in c.execute("SELECT * FROM 指令廊 ORDER BY 下发时 DESC LIMIT 100").fetchall()]
     c.close()
     return rows
 
@@ -171,10 +184,136 @@ class 指令入(BaseModel):
     动作: str
     载荷: dict = Field(default_factory=dict)
     凭证指纹: str | None = None
+    令号键: str | None = None
+
+
+def _写廊行(c, 令号, body, 指纹, ts, 状态, 说明, 闭环时="", 令号键=""):
+    c.execute(
+        "INSERT INTO 指令廊(令号,设备键,动作,载荷,状态,凭证指纹,下发时,闭环时,说明,令号键) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (
+            令号,
+            body.设备键,
+            body.动作,
+            json.dumps(body.载荷, ensure_ascii=False),
+            状态,
+            指纹,
+            ts,
+            闭环时,
+            说明,
+            令号键,
+        ),
+    )
+
+
+def _首见带键下发(c, body, 设备, 指纹, ts, 令号键):
+    """首次见键：新开廊行（+补投条）与索引在同一事务提交；任一失败整体回滚。"""
+    令号 = "CMD-" + uuid.uuid4().hex[:10]
+    if 指纹 != 设备["凭证指纹"]:
+        _写廊行(c, 令号, body, 指纹, ts, "拒令", "凭证指纹与在册不符", 闭环时=ts, 令号键=令号键)
+        _建索引并提交(c, body, 令号键, 令号, "拒令", ts)
+        return 幂等键.摘要(False, 令号, "拒令", 令号键, 1, 0, "凭证指纹与在册不符")
+
+    if 设备["在线"] == "离线":
+        _写廊行(c, 令号, body, 指纹, ts, "在途", "离线积压", 令号键=令号键)
+        序 = c.execute(
+            "SELECT COALESCE(MAX(序),0)+1 n FROM 补投条 WHERE 设备键=? AND 状态='积压'",
+            (body.设备键,),
+        ).fetchone()["n"]
+        条号 = "Q-" + uuid.uuid4().hex[:10]
+        c.execute(
+            "INSERT INTO 补投条(条号,设备键,令号,序,状态,入条时) VALUES(?,?,?,?,'积压',?)",
+            (条号, body.设备键, 令号, 序, ts),
+        )
+        _建索引并提交(c, body, 令号键, 令号, "在途", ts)
+        return 幂等键.摘要(
+            False, 令号, "在途", 令号键, 1, 1, "离线积压", 条号=条号
+        )
+
+    _写廊行(c, 令号, body, 指纹, ts, "送达", "在线直达", 闭环时=ts, 令号键=令号键)
+    _建索引并提交(c, body, 令号键, 令号, "送达", ts)
+    return 幂等键.摘要(False, 令号, "送达", 令号键, 1, 0, "在线直达")
+
+
+def _建索引并提交(c, body, 令号键, 令号, 首次状态, ts):
+    幂等键.建索引(c, 令号键, body.设备键, 令号, 首次状态, ts, 说明="廊行复用口径")
+    c.commit()
 
 
 @api.post("/指令廊/下发")
 def 下发指令(body: 指令入):
+    # 缺键/空键/空白键一律不走幂等捷径，按普通廊行处理。
+    键 = (body.令号键 or "").strip()
+    if 键:
+        return _带键下发(body, 键)
+    return _普通下发(body)
+
+
+def _带键下发(body: 指令入, 令号键: str):
+    """带键：独占键 → BEGIN IMMEDIATE 内查索引；命中即复用（零增量），未命中首见开行。"""
+    try:
+        with 幂等键.独占键(令号键):  # 撞车在 __enter__ 抛出，失败闭
+            return _带键下发事务(body, 令号键)
+    except 幂等键.撞车 as e:
+        raise HTTPException(409, str(e)) from e
+
+
+def _带键下发事务(body: 指令入, 令号键: str):
+    c = 连接()
+    try:
+        # 写事务先于索引读取：跨进程也串行化，后到者读到已提交索引即复用。
+        c.execute("BEGIN IMMEDIATE")
+        设备 = c.execute("SELECT * FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone()
+        if not 设备:
+            raise HTTPException(400, "设备不在册")
+        指纹 = body.凭证指纹 or 设备["凭证指纹"]
+        索引 = 幂等键.索引行(c, 令号键)
+        if 索引:
+            if 索引["设备键"] != body.设备键:
+                raise HTTPException(
+                    409, f"令号键 {令号键} 已绑定设备 {索引['设备键']}，不得跨设备复用"
+                )
+            廊, 集合 = 幂等键.校映射(c, 索引, 令号键)
+            c.rollback()
+            return 幂等键.摘要(
+                True,
+                索引["令号"],
+                廊["状态"],
+                令号键,
+                0,
+                0,
+                "命中已有键 · 廊行复用",
+                廊令号集合=集合,
+            )
+        ts = 现在()
+        out = _首见带键下发(c, body, 设备, 指纹, ts, 令号键)
+        out["廊令号集合"] = 幂等键.廊令号集合(c, 令号键)
+        return out
+    except HTTPException:
+        c.rollback()
+        raise
+    except 幂等键.撞车 as e:
+        c.rollback()
+        raise HTTPException(409, str(e)) from e
+    except 幂等键.映射破损 as e:
+        c.rollback()
+        raise HTTPException(409, str(e)) from e
+    except sqlite3.OperationalError as e:
+        # 跨进程抢写权失败（database is locked/busy）同样失败闭，不另开廊行。
+        c.rollback()
+        文 = str(e)
+        if "locked" in 文 or "busy" in 文:
+            raise HTTPException(409, f"令号键 {令号键} 写权被占，撞车失败闭") from e
+        raise
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
+
+
+def _普通下发(body: 指令入):
+    """无键对照：不触碰索引，走普通廊行。"""
     c = 连接()
     设备 = c.execute("SELECT * FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone()
     if not 设备:
@@ -324,6 +463,47 @@ def 轮换凭证(body: 轮换入):
     return {"ok": True, "轮号": 轮号, "旧指纹": 旧, "新指纹": body.新指纹}
 
 
+@api.get("/令号键索引")
+def 列令号键(令号键: str | None = None):
+    c = 连接()
+    if 令号键:
+        rows = [行(r) for r in c.execute("SELECT * FROM 令号键索引 WHERE 令号键=?", (令号键,)).fetchall()]
+    else:
+        rows = [行(r) for r in c.execute("SELECT * FROM 令号键索引 ORDER BY 建立时 DESC").fetchall()]
+    c.close()
+    return rows
+
+
+@api.get("/指令幂等核对")
+def 指令幂等核对(令号键: str | None = None):
+    """核对口：回令号键、廊令号集合、廊行增量、补投增量、valid。
+
+    另附 补投水位（该设备当前积压条数），供与廊令号集合同屏对照。
+    """
+    c = 连接()
+    if 令号键:
+        项们 = [幂等键.核对一键(c, 令号键)]
+    else:
+        项们 = 幂等键.核对全部(c)
+    汇总 = []
+    for 项 in 项们:
+        索引 = 幂等键.索引行(c, 项["令号键"])
+        水位 = (
+            c.execute(
+                "SELECT COUNT(*) n FROM 补投条 WHERE 设备键=? AND 状态='积压'",
+                (索引["设备键"],),
+            ).fetchone()["n"]
+            if 索引
+            else 0
+        )
+        项 = dict(项)
+        项["补投水位"] = 水位
+        项["口径"] = 幂等键.口径
+        汇总.append(项)
+    c.close()
+    return {"口径": 幂等键.口径, "项": 汇总}
+
+
 @api.get("/对影验")
 def 对影验(设备键: str | None = None):
     c = 连接()
@@ -397,6 +577,133 @@ def 演示上报():
 def 演示下发():
     data = _读预置("预置指令")
     return 下发指令(指令入(**data))
+
+
+def _确保演示设备() -> str:
+    """幂等准备演示设备：已在册则不改指纹（轮换后重试仍须一致），缺则入册并回齐影子。"""
+    设备 = _读预置("预置设备")
+    键 = 设备["设备键"]
+    c = 连接()
+    已在册 = c.execute("SELECT 1 FROM 设备册 WHERE 设备键=?", (键,)).fetchone()
+    c.close()
+    if not 已在册:
+        写设备(设备入(**设备))
+    写期望(期望入(**_读预置("预置期望")))
+    写上报(上报入(**_读预置("预置上报")))
+    return 键
+
+
+def _核对响应(令号键: str) -> dict:
+    c = 连接()
+    项 = 幂等键.核对一键(c, 令号键)
+    索引 = 幂等键.索引行(c, 令号键)
+    项["补投水位"] = (
+        c.execute(
+            "SELECT COUNT(*) n FROM 补投条 WHERE 设备键=? AND 状态='积压'",
+            (索引["设备键"],),
+        ).fetchone()["n"]
+        if 索引
+        else 0
+    )
+    c.close()
+    return 项
+
+
+@api.post("/演示/幂等在线")
+def 演示幂等在线():
+    """在线带键下发（首枪）。"""
+    键 = _确保演示设备()
+    首 = 下发指令(指令入(**_读预置("预置幂等在线")))
+    令号键 = 首["令号键"]
+    return {"首枪": 首, "核对": _核对响应(令号键)}
+
+
+@api.post("/演示/幂等网关重试")
+def 演示幂等网关重试():
+    """同键再打 —— 网关重试夹具（独立文件）。应复用首次廊令，零增量。"""
+    键 = _确保演示设备()
+    再 = 下发指令(指令入(**_读预置("预置幂等网关重试")))
+    令号键 = 再["令号键"]
+    return {"重试": 再, "核对": _核对响应(令号键)}
+
+
+@api.post("/演示/幂等人工重发")
+def 演示幂等人工重发():
+    """同键再打 —— 人工重发夹具（独立文件）。口径与网关重试一致：复用，零增量。"""
+    _确保演示设备()
+    再 = 下发指令(指令入(**_读预置("预置幂等人工重发")))
+    令号键 = 再["令号键"]
+    return {"重发": 再, "核对": _核对响应(令号键)}
+
+
+@api.post("/演示/幂等离线")
+def 演示幂等离线():
+    """离线积压带键：首枪开廊行+1 补投条；同键再打不新增积压。"""
+    键 = _确保演示设备()
+    断线(断线入(设备键=键))
+    幂等 = _读预置("预置幂等离线")
+    首 = 下发指令(指令入(**幂等))
+    再 = 下发指令(指令入(**幂等))
+    补 = 重连补投(断线入(设备键=键))
+    令号键 = 首["令号键"]
+    return {"首枪": 首, "再打": 再, "补投": 补, "核对": _核对响应(令号键)}
+
+
+@api.post("/演示/幂等并发")
+def 演示幂等并发():
+    """同键并发撞车：多线程同刻打同一键。撞车者失败闭（409），幸存者共用一条廊行。"""
+    _确保演示设备()
+    幂等 = _读预置("预置幂等并发")
+    n = int(幂等.get("并发数", 4))
+    起跑 = threading.Barrier(n)
+
+    def 打(_i):
+        起跑.wait()
+        try:
+            出 = 下发指令(指令入(**幂等))
+            return {"ok": True, "结果": 出}
+        except HTTPException as e:
+            return {"ok": False, "状态码": e.status_code, "说明": e.detail}
+
+    结果们 = []
+    with ThreadPoolExecutor(max_workers=n) as 池:
+        结果们 = list(池.map(打, range(n)))
+    令号键 = 幂等["令号键"]
+    成 = [r for r in 结果们 if r["ok"]]
+    败 = [r for r in 结果们 if not r["ok"]]
+    核对 = _核对响应(令号键)
+    # 廊行数以核对口为准则：并发组可能先于他组提交，直接数库会读到 0。
+    廊行数 = len(核对["廊令号集合"])
+    return {
+        "并发数": n,
+        "成功": len(成),
+        "撞车失败闭": len(败),
+        "失败明细": 败,
+        "廊行数": 廊行数,
+        "令号集合": sorted(set(核对["廊令号集合"])),
+        "核对": 核对,
+    }
+
+
+@api.post("/演示/幂等无键对照")
+def 演示幂等无键对照():
+    """无键对照：同一业务动作两次不带键，走普通廊行 —— 两条独立廊行，不建索引。"""
+    键 = _确保演示设备()
+    a = 下发指令(指令入(设备键=键, 动作="无键对照", 载荷={"n": 1}))
+    b = 下发指令(指令入(设备键=键, 动作="无键对照", 载荷={"n": 1}))
+    c = 连接()
+    索引数 = c.execute(
+        "SELECT COUNT(*) n FROM 令号键索引 WHERE 设备键=? AND 令号 IN (?,?)",
+        (键, a["令号"], b["令号"]),
+    ).fetchone()["n"]
+    c.close()
+    return {
+        "第一枪": a,
+        "第二枪": b,
+        "廊行数": 2,
+        "索引行数": 索引数,
+        "令号集合": sorted([a["令号"], b["令号"]]),
+    }
 
 
 @api.post("/演示/对影闭环")
